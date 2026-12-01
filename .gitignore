@@ -12,6 +12,7 @@ out/
 
 # ---- Kotlin Multiplatform ----
 kotlin-js-store/
+.kotlin/
 
 # ---- IntelliJ IDEA / JetBrains ----
 .idea/
@@ -68,10 +69,12 @@ test-data/
 mc-instance/
 conduit-data/
 
-# ---- Claude Code ----
+# ---- AI coding assistants ----
+# 工具配置按开发者个人习惯放在本地，项目指令只维护 AGENTS.md
 .worktrees/
-.claude/worktrees/
-docs/superpowers/
+.claude/
+# 只忽略 plan：plan 是本地工作产物，做完后结果体现在提交记录里
+docs/superpowers/plans/
 
 # ---- CodeBuddy / editor local state (safe to ignore, not the whole .codebuddy folder) ----
 .codebuddy/cache/
