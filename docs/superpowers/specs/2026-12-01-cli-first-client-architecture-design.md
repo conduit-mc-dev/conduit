@@ -33,9 +33,9 @@ shared-core     协议层：DTO、ConduitApiClient、ConduitWsClient、下载客
 client-core     客户端核心：配置与凭据、连接、事件流、任务等待、多步操作
     ↑
 cli             第一个前端：解析参数、调用 client-core、渲染输出
-desktop / web   占位，将来同样只依赖 client-core
+（GUI / Web）    之后新建，同样只依赖 client-core
 
-daemon          服务端，只依赖 shared-core，结构不变
+daemon          服务端，只依赖 shared-core
 ```
 
 依赖方向只向下。`client-core` 不依赖任何前端，前端之间互不依赖，`daemon` 与客户端之间只通过 `docs/api-protocol.md` 定义的协议通信。
@@ -59,7 +59,7 @@ GUI 回来时，它的 ViewModel 写在 GUI 模块里，建在 `client-core` 之
 
 ### D1 新增 `client-core` 模块
 
-`client-core` 是 JVM 模块，依赖 `shared-core`，不依赖 Compose 或任何 CLI 库，也不使用 Koin。依赖关系由前端在入口处手工组装。`shared-core` 目前以 `api` 方式传递了 `koin-core`，但它自己没有代码用到 Koin，这项依赖可以删掉。
+`client-core` 是 JVM 模块，依赖 `shared-core`，不依赖 Compose 或任何 CLI 库，也不使用 Koin。依赖关系由前端在入口处手工组装。`shared-core` 目前以 `api` 方式传递了 `koin-core`，但它自己没有代码用到 Koin，这项依赖随 D9 一起删除。
 
 它目前只面向 JVM，因为它依赖的 `ConduitApiClient` 和 `ConduitWsClient` 都在 `shared-core/jvmMain`。将来做 Web 前端，需要先把这两个客户端移到 `commonMain`。阻碍只有三处：`engine.cio`、`java.io.Closeable`、`slf4j`。这项迁移不在本文范围内。
 
@@ -86,7 +86,7 @@ GUI 回来时，它的 ViewModel 写在 GUI 模块里，建在 `client-core` 之
 `client-core` 因此拆成两部分：
 
 - **配置**：读写已配对 daemon 的列表，每项包含 id、名称、地址和 token，并按名称或 id 解析出一个 daemon。支持多个 daemon，旧实现里重启后只剩一个 daemon 的缺陷不再存在。
-- **连接**：只有需要事件时（跟随控制台、等待任务）才建立 WebSocket 连接，用完就关闭。WebSocket 客户端通过工厂注入，不再像旧 `DaemonSession` 那样在内部写死 `new`。
+- **连接**：只有需要实时事件时（例如跟随控制台）才建立 WebSocket 连接，用完就关闭。WebSocket 客户端通过工厂注入，不再像旧 `DaemonSession` 那样在内部写死 `new`。
 
 GUI 需要常驻连接时，在这两部分之上自己维护连接的生命周期。
 
@@ -100,15 +100,13 @@ GUI 需要常驻连接时，在这两部分之上自己维护连接的生命周�
 
 ### D6 长任务的等待方式
 
-下载 server.jar、安装加载器、构建整合包都是长任务：daemon 立即返回 taskId，进度和结果通过 WebSocket 的 `task.progress` 和 `task.completed` 推送。这两类事件会发给所有连接，不需要订阅。
+下载 server.jar、安装加载器、构建整合包都是长任务：daemon 立即返回 taskId，任务在后台执行。
 
-协议里没有按 taskId 查询任务状态的端点，只能取消任务。如果任务在客户端连上 WebSocket 之前就结束，客户端会错过结果。`awaitTask` 因此这样实现：
+协议增加 `GET /api/v1/tasks/{taskId}`，返回任务的类型、所属实例、状态（`running`、`done`、`error`、`cancelled`）、进度和消息。任务状态的 DTO 放在 `shared-core`，daemon 改为使用它。
 
-1. 先建立 WebSocket 连接，再发起会产生任务的请求。
-2. 以 `task.completed` 为准判定任务结束。
-3. 连接中断后，改为查询任务影响的资源来判断结果，例如实例是否已离开 `initializing`、加载器是否已安装。
+`awaitTask` 只以这个端点为准：先查询一次，任务未结束就按固定间隔继续查询，直到进入终态。进度也取自同一个响应。这样等待任务不需要 WebSocket，也不存在「任务在客户端连上 WebSocket 之前就结束」的竞态。WebSocket 的 `task.progress` 和 `task.completed` 留给需要即时刷新的前端使用，正确性不依赖它们。
 
-更直接的做法是在协议里增加 `GET /api/v1/tasks/{taskId}`，见第 10 节。
+daemon 只在内存里保存任务：重启后全部丢失，已结束的任务在总数超过 100 个时会被清理。查询返回 404 时，`awaitTask` 报告任务已不存在。多步操作（如创建实例）遇到这种情况时，改查相关资源的状态来判断结果。
 
 ### D7 CLI 使用 Clikt
 
@@ -125,9 +123,13 @@ CLI 通过 Gradle `application` 插件的 `installDist` 分发，会同时生成
 - 退出码：`0` 表示成功；`1` 表示 daemon 返回错误或本地错误，错误信息带协议错误码；`2` 表示用法错误；`3` 表示无法连接 daemon。Clikt 默认用 `1` 表示用法错误，需要在入口处改成 `2`，让脚本能区分「参数写错」和「操作失败」。
 - 全局参数 `--daemon <名称或 id>` 用来选择 daemon，也可以用环境变量 `CONDUIT_DAEMON`。只配对了一个 daemon 时可以省略。
 
-### D9 desktop 降为占位
+### D9 删除 desktop 和 web 模块
 
-`desktop` 模块和 `web` 一样只保留占位。现有代码保留在 git 历史里。删除前先把值得保留的逻辑迁到 `client-core`：
+GUI 代码全部清理后，`desktop` 只剩空壳；`web` 本来就只有 16 行占位。空模块仍会拉取 Compose 和 Wasm 工具链，拖慢构建，所以两个模块都直接删除，并从 `settings.gradle.kts` 移除。代码保留在 git 历史里，GUI 开工时再新建模块。
+
+只有它们使用的依赖一并删除：Compose 插件、Koin、navigation-compose、lifecycle、`kotlinx-coroutines-swing`、mockk，以及 `shared-core` 以 `api` 方式传递的 `koin-core`。`shared-core` 的 `wasmJs` target 保留，它能在编译期拦住混进 `commonMain` 的 JVM 专属代码。
+
+删除前先把值得保留的逻辑迁到 `client-core`：
 
 | 来源 | 处理 |
 |---|---|
@@ -138,12 +140,26 @@ CLI 通过 Gradle `application` 插件的 `installDist` 分发，会同时生成
 | 屏幕状态、导航、未保存拦截、搜索过滤、`InstanceListViewModel` 的分组视图 | 丢弃 |
 | 其余 ViewModel 里的单次 API 调用 | 丢弃，CLI 直接调用 `ConduitApiClient` |
 
-### D10 不动 daemon 的结构
+### D10 daemon 只做客户端需要的改动
 
-本设计不重组 daemon。审计发现的 daemon 正确性问题（WebSocket token 写入访问日志、非原子写入、并发创建实例的竞态等）另行处理。本设计只改两处：
+本设计不重组 daemon。审计发现的 daemon 正确性问题（WebSocket token 写入访问日志、非原子写入、并发创建实例的竞态等）另行处理。本设计对 daemon 的改动只有：
 
-- 把测试工具抽成 `daemon` 的 test fixtures，见第 7 节。
+- 增加 `GET /api/v1/tasks/{taskId}`（D6）。
+- 增加 `conduitd pair`，并取消未认证的首次配对（D11）。
+- 把测试工具抽成 `daemon` 的 test fixtures（第 7 节）。
 - 修正 `api-protocol.md` 与实现不一致的地方。CLI 以协议为准实现，协议必须可信。
+
+协议的改动先改文档，再改实现。
+
+### D11 配对码由服务器上的 `conduitd pair` 生成
+
+daemon 的可执行文件叫 `conduitd`，客户端 CLI 叫 `conduit`。两者分开发布：daemon 跑在 VPS 上，客户端跑在服主和玩家的电脑上，谁都不需要对方的依赖。`conduitd` 有两个子命令，同样用 Clikt 实现：`serve` 启动服务，不带子命令时默认执行它；`pair` 生成配对码并打印到 stdout。
+
+`pair` 是独立进程，而 daemon 目前把待确认的配对码放在进程内存里，`pair` 没法把配对码交给它。因此待确认的配对码改存在数据目录里的一个文件中：`conduitd pair` 和 `POST /api/v1/pair/initiate` 写同一个文件，`POST /api/v1/pair/confirm` 读取后删除。同一时间只有一个待确认的配对码，新生成的会覆盖旧的，有效期仍是 5 分钟。文件采用原子替换写入，POSIX 系统上权限设为 `600`。
+
+这样以「能登录服务器并访问数据目录」作为服主身份的证明，不新增网络接口。`pair` 必须使用与运行中的 daemon 相同的数据目录。目前默认目录 `conduit-data` 是相对当前工作目录的，所以 `serve` 和 `pair` 都增加 `--data-dir` 选项，并继续支持 `CONDUIT_DATA_DIR`。
+
+有了 `conduitd pair`，就取消首次配对时的 setup mode。目前 daemon 在没有配对设备时，允许任何能连上端口的人调用 `initiate`，响应里直接带回配对码，对方接着调用 `confirm` 就能拿到 token。从 daemon 启动到服主完成配对，这个窗口一直开着。改动后，`initiate` 一律需要认证，首次配对只能通过 `conduitd pair` 完成；已配对的客户端仍可以用 `initiate` 为新设备生成配对码。
 
 ## 6. CLI 命令
 
@@ -163,7 +179,7 @@ conduit java list
 conduit task cancel <taskId>
 ```
 
-- `daemon pair-code` 让已配对的客户端为新设备生成配对码，对应 `POST /api/v1/pair/initiate`。
+- `daemon add` 使用的配对码有两个来源：服务器上的 `conduitd pair`，或另一台已配对客户端上的 `daemon pair-code`（对应 `POST /api/v1/pair/initiate`）。首次配对只能用前者。
 - 会产生长任务的命令默认等到任务完成，并在 stderr 显示进度。加 `--no-wait` 时直接返回 taskId。
 - `console --follow` 持续输出控制台，直到用户按 Ctrl-C。
 
@@ -186,6 +202,7 @@ conduit task cancel <taskId>
 - Minecraft 服务端进程用现有的 `MockMcServer` 一类假主类替代，以 `-cp java.class.path` 启动。
 - 上述工具从 `daemon/src/test` 移到 `daemon` 的 test fixtures，`client-core` 和 `cli` 的测试通过 `testFixtures(project(":daemon"))` 使用。`daemon` 自己的测试同样改用 fixtures，保证只有一份。
 - 每个测试使用独立的临时数据目录和 `CONDUIT_CONFIG_DIR`。
+- 配对测试在同一个临时数据目录上调用 `conduitd pair` 的实现生成配对码，再用客户端完成配对，验证配对码经文件交给运行中 daemon 的过程。
 
 测试等待异步结果时，一律等待具体的事件或状态，并设置超时；不写固定时长的 `delay`。
 
@@ -215,9 +232,3 @@ conduit task cancel <taskId>
 - 把 `ConduitApiClient` 和 `ConduitWsClient` 移到 `commonMain`（见 D1）。
 - daemon 的重组和正确性修复（见 D10）。
 - CLI 的原生镜像和安装包。
-
-## 10. 待定问题
-
-1. **是否在协议里增加 `GET /api/v1/tasks/{taskId}`。** 增加后，D6 不再需要先连 WebSocket，也不需要通过资源状态间接判断任务结果。代价是修改协议，并在 daemon 增加一个端点。
-2. **服主如何拿到第一个配对码。** 协议建议用 daemon 端命令 `conduit pair` 在服务器上打印配对码，但 daemon 只有启动服务的入口，没有实现这个命令，也不会把配对码写到控制台。现在只能在「尚未配对任何设备」的状态下，从网络上调用 `POST /api/v1/pair/initiate` 获取。需要决定是否给 daemon 增加这个命令。这会影响 `conduit daemon add` 的用法说明。另外，客户端 CLI 也叫 `conduit`，两个可执行文件需要用不同的名字，例如 daemon 端改叫 `conduitd`。
-3. **desktop 占位是否参与默认构建。** 占位模块仍会拉取 Compose 依赖，拖慢根构建。可以保持现状，也可以先从 `settings.gradle.kts` 里移除，等 GUI 开工时再加回。
